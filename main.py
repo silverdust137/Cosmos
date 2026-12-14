@@ -26,6 +26,8 @@ quadric=None
 lastTime=0.
 activePanel='Create'
 dragStart=None
+cameraTransition=None
+bodyTransition=None
 hitAreas=[]
 sidebarWidth=268
 bottomHeight=174
@@ -42,10 +44,45 @@ def step(dt):
     physics.sampleTrails(state,dt)
 
 
+def stopCameraTransition():
+    global cameraTransition
+    cameraTransition=None
+
+
+def startCameraTransition(angleDelta,elevationDelta):
+    global cameraTransition
+    startAngle=state['cameraAngle']
+    startElevation=state['cameraElevation']
+    endElevation=max(-85,min(85,startElevation+elevationDelta))
+    duration=min(.40,max(.16,.14+max(abs(angleDelta),abs(endElevation-startElevation))*.002))
+    cameraTransition=[startAngle,startElevation,angleDelta,endElevation-startElevation,0.,duration]
+
+
+def updateCameraTransition(dt):
+    global cameraTransition
+    if cameraTransition is None: return
+    startAngle,startElevation,angleDelta,elevationDelta,elapsed,duration=cameraTransition
+    elapsed=min(duration,elapsed+max(0.,dt))
+    t=elapsed/duration
+    eased=t*t*(3-2*t)
+    state['cameraAngle']=(startAngle+angleDelta*eased)%360
+    state['cameraElevation']=startElevation+elevationDelta*eased
+    if elapsed>=duration: cameraTransition=None
+    else: cameraTransition[4]=elapsed
+
+
+def orbitCamera(key):
+    # Continue from the visible angle if another camera action interrupts.
+    offsets={GLUT_KEY_LEFT:(-5,0),GLUT_KEY_RIGHT:(5,0),GLUT_KEY_UP:(0,4),GLUT_KEY_DOWN:(0,-4)}
+    if key in offsets: startCameraTransition(*offsets[key])
+
+
 def idle():
     global lastTime
     now=time.monotonic()
     dt=max(0,min(.05,now-lastTime)); lastTime=now
+    updateCameraTransition(dt)  # Real time, independent of simulation speed/pause.
+    updateBodyTransition(dt)
     if not state['paused'] and dt>0:
         dt*=state['speed']
         count=max(1,math.ceil(dt/.01))
@@ -63,6 +100,8 @@ def refreshScene():
 
 def loadExperiment(k):
     if physics.loadPreset(state,k) or events.loadPreset(state,k):
+        stopCameraTransition()
+        stopBodyTransition()
         state['menu']=False; state['help']=False
         refreshScene()
 
@@ -82,12 +121,15 @@ def keyboardListener(key,x,y):
 
 def performAction(k):
     s=state
+    # Explicit edits and simulation actions take precedence over a drag animation.
+    if k in ('1','2','3','4','5','6','7','x','r',' ','n','w','s','a','d','q','e','o','b','u','y'):
+        stopBodyTransition()
     kinds={'1':'Star','2':'Rocky planet','3':'Gas planet','4':'Moon','5':'Asteroid','6':'Black hole','7':'Comet'}
     if k in kinds:
         s['paused']=True; bodies.addAtFreePosition(s,kinds[k])
     elif k=='\t': bodies.cycleSelected(s)
     elif k=='x': bodies.deleteSelected(s)
-    elif k=='r': bodies.resetScene(s); bodies.message(s,'Universe cleared.')
+    elif k=='r': stopCameraTransition(); bodies.resetScene(s); bodies.message(s,'Universe cleared.')
     elif k==' ': s['paused']=not s['paused']
     elif k=='n' and s['paused']: step(.01)
     elif k in ',.':
@@ -167,6 +209,8 @@ def updateInitialTrial():
 
 def startCalibration():
     global calibrationClicks,dragStart
+    stopCameraTransition()
+    stopBodyTransition()
     calibrationClicks=[]; dragStart=None
     glutPostRedisplay()
 
@@ -238,16 +282,44 @@ def pickBody(x,y):
     return None
 
 
+def stopBodyTransition():
+    global bodyTransition
+    bodyTransition=None
+
+
 def moveBody(bid,depth,dx,dy,frame):
+    # Compute the same destination as the original drag, but animate toward it.
+    global bodyTransition
     b=bodies.getBody(state,bid)
     if not b: return
     if not state['paused']:
         bodies.message(state,'Pause before dragging a body.'); return
     eye,outward,right,up,fx,fy=frame
-    for i,k in enumerate('xyz'):
-        b[k]=max(-600,min(600,b[k]+depth*(dx*right[i]/fx+dy*up[i]/fy)))
+    start=tuple(b[k] for k in 'xyz')
+    end=tuple(max(-600,min(600,start[i]+depth*(dx*right[i]/fx+dy*up[i]/fy))) for i in range(3))
+    if start==end: return
+    duration=min(.40,max(.16,.14+math.hypot(dx,dy)*.001))
+    bodyTransition=[b,start,end,0.,duration]
     state['trails'][bid]=[]; state['prediction']=[]
+    glutPostRedisplay()
+
+
+def updateBodyTransition(dt):
+    global bodyTransition
+    if bodyTransition is None: return
+    b,start,end,elapsed,duration=bodyTransition
+    # Check identity as well as ID: a new preset can reuse old IDs.
+    if not state['paused'] or bodies.getBody(state,b['id']) is not b:
+        stopBodyTransition(); return
+    elapsed=min(duration,elapsed+max(0.,dt))
+    t=elapsed/duration
+    eased=t*t*(3-2*t)
+    for i,k in enumerate('xyz'):
+        b[k]=end[i] if elapsed>=duration else start[i]+(end[i]-start[i])*eased
+    state['prediction']=[]
     updateInitialTrial(); refreshScene()
+    if elapsed>=duration: stopBodyTransition()
+    else: bodyTransition[3]=elapsed
 
 
 def mouseListener(button,action,x,y):
@@ -263,6 +335,8 @@ def mouseListener(button,action,x,y):
                 if left<=x<left+width and bottom<=y<bottom+height:
                     callback(); return
             if inUniverse(x,y):
+                stopCameraTransition()
+                stopBodyTransition()
                 dragStart=(x,y,pickBody(x,y),sceneCamera)
         elif action==GLUT_UP:
             start=dragStart; dragStart=None
@@ -274,8 +348,7 @@ def mouseListener(button,action,x,y):
                 selectBody(bid)
                 if abs(dx)+abs(dy)>=3 and frame: moveBody(bid,depth,dx,dy,frame)
             elif abs(dx)+abs(dy)>=3:
-                state['cameraAngle']=(state['cameraAngle']-dx*.35)%360
-                state['cameraElevation']=max(-85,min(85,state['cameraElevation']-dy*.35))
+                startCameraTransition(-dx*.35,-dy*.35)
                 glutPostRedisplay()
     elif button==GLUT_RIGHT_BUTTON and action==GLUT_DOWN and inUniverse(x,y):
         performAction('f')
@@ -400,12 +473,12 @@ def drawSidebar():
             actionButton(x,596-i*36,w,32,label+(' ON' if state[field] else ' OFF'),key,state[field])
         actionButton(x,330,120,30,'Zoom in','+'); actionButton(x+126,330,120,30,'Zoom out','-')
         for i,(label,key) in enumerate([('Orbit left',GLUT_KEY_LEFT),('Orbit right',GLUT_KEY_RIGHT),('Elevate',GLUT_KEY_UP),('Lower',GLUT_KEY_DOWN)]):
-            button(x+(i%2)*126,288-(i//2)*35,120,30,label,lambda key=key:bodies.changeCamera(state,key))
+            button(x+(i%2)*126,288-(i//2)*35,120,30,label,lambda key=key:orbitCamera(key))
     elif activePanel=='Actions':
         for i,(label,key) in enumerate([('Trigger supernova','u'),('Remove Sun','y'),('Delete selected','x'),('Generate asteroid belt','b'),('Set orbit center','i'),('Circular orbit velocity','o'),('Clear universe','r')]):
             actionButton(x,596-i*39,w,34,label,key)
     else:
-        for i,line in enumerate(['Click a body to select it.','Pause; drag body and release to move.','Drag empty space to orbit on release.','Right click: follow selected body.','Edit: +/- beside each property.','Arrows move world X/Y.','Experiments load paused.','View controls zoom and overlays.','All physics is illustrative.']):
+        for i,line in enumerate(['Click a body to select it.','Pause; drag body; release to glide.','Drag empty space; release to ease orbit.','Right click: follow selected body.','Edit: +/- beside each property.','Arrows move world X/Y.','Experiments load paused.','View controls zoom and overlays.','All physics is illustrative.']):
             events.drawText(x,600-i*25,line)
         button(x,230,w,30,'Calibrate mouse (C)',startCalibration)
 
